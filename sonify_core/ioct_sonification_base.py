@@ -871,6 +871,9 @@ class BaseIOCTSonification:
             self.spline_thread.join(timeout=timeout)
 
     def start_simulator(self, *, suppress_output=False, new_process_group=False):
+        if not self.simulator_path:
+            print("⚠️ No simulator path provided - assuming SonoBox already running")
+            return None
         kwargs = {}
         if suppress_output:
             kwargs["stdout"] = subprocess.DEVNULL
@@ -878,7 +881,6 @@ class BaseIOCTSonification:
         if new_process_group:
             kwargs["preexec_fn"] = os.setsid
         return subprocess.Popen([self.simulator_path], **kwargs)
-
     @staticmethod
     def show_startup_preview(frame, *, wait_ms=0, window_name="Press any key to start sonification"):
         cv2.imshow(window_name, frame)

@@ -4,12 +4,18 @@ import cv2
 import time
 
 ONNX_PATH = "../BScanSeg/BScanSeg/data/segmentation.onnx"
-session = ort.InferenceSession(
-    ONNX_PATH,
-    providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]
+session = None
+input_name = None
 
-                               )
-input_name = session.get_inputs()[0].name
+def get_session():
+    global session, input_name
+    if session is None:
+        session = ort.InferenceSession(
+            ONNX_PATH,
+            providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        )
+        input_name = session.get_inputs()[0].name
+    return session, input_name
 
 color_map = np.array([
     [0, 0, 0],        
@@ -31,17 +37,16 @@ def read_bscan_image_as_tensor(path):
     
     return input_tensor, orig_shape
 
-def get_probabilities(bscan_tensor, onnx_session, input_name):
-    
-    inputs = {input_name: bscan_tensor}
-    outputs = onnx_session.run(None, inputs)
+def get_probabilities(bscan_tensor, onnx_session=None, inp_name=None):
+    sess, inp = get_session()
+    inputs = {inp: bscan_tensor}
+    outputs = sess.run(None, inputs)
     probs = outputs[0].squeeze()
-    
     return probs
 
 
 def segment_bscan(img, threshold=0.5):
-    probs = get_probabilities(img, session, input_name)
+    probs = get_probabilities(img)
     # perturb probabilities to test confidence-based adjustments
     global_confidence = np.mean(np.max(probs, axis=0))
     # randomly drop it below threshold 10% of the time to simulate low-confidence cases

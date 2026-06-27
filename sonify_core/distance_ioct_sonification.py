@@ -69,7 +69,84 @@ def map_distance_to_pulse_frequency(distance, max_distance=100.0, min_freq=0.5, 
     return max(min_freq, frequency)
 
 
-def send_pulse_frequency(frequency, base_tone_freq=440.0):
+def map_thickness_deformation_to_gain(deformation, min_gain=-20.0, max_gain=0.0):
+    deformation = max(deformation, 0.0)
+    return min_gain + (deformation ** 0.5) * (max_gain - min_gain)
+
+
+def map_intensity_deformation_to_harmonicity(deformation, min_harm=1.0, max_harm=3.5):
+    deformation = max(deformation, 0.0)  
+    return min_harm + deformation * (max_harm - min_harm)
+
+
+def map_intensity_deformation_to_mod_index(deformation, min_mod=0.0, max_mod=5.0):
+    return min_mod + (deformation ** 2) * (max_mod - min_mod)
+
+
+def map_region_to_timbre(anatomical_region, current_class, deformation=0.0):
+    if anatomical_region == "vitreous" or current_class == 0:
+        return 0.0
+    if anatomical_region == "ILM" or current_class == 2:
+        return 1.0
+    if anatomical_region == "retina" or current_class == 4:
+        return 2.0 + deformation * 1.0
+    if anatomical_region == "RPE" or current_class == 3:
+        return 3.0
+    return 0.0
+
+
+def compute_thickness_deformation(needle_tip_pos, current_ilm_line, current_rpe_line,
+                                  baseline_thickness, context_window=40):
+    if needle_tip_pos[0] is None:
+        return 0.0
+
+    tip_x = int(np.clip(needle_tip_pos[0], 0, len(current_ilm_line) - 1))
+    x_start = max(0, tip_x - context_window)
+    x_end = min(len(current_ilm_line), tip_x + context_window)
+
+    current_thickness = current_rpe_line[x_start:x_end] - current_ilm_line[x_start:x_end]
+    baseline_window = baseline_thickness[x_start:x_end]
+
+    valid = (~np.isnan(current_thickness)) & (~np.isnan(baseline_window)) & (baseline_window > 5)
+    if not np.any(valid):
+        return 0.0
+
+    relative_change = (baseline_window[valid] - current_thickness[valid]) / baseline_window[valid]
+    return float(np.clip(np.nanmedian(relative_change), 0.0, 1.0))
+
+
+def compute_intensity_deformation(frame, baseline_gray, needle_tip_pos, roi_size=80):
+    if needle_tip_pos[0] is None:
+        return 0.0
+
+    if len(frame.shape) == 3:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = frame
+
+    h, w = gray.shape
+    tip_x, tip_y = int(needle_tip_pos[0]), int(needle_tip_pos[1])
+    half = roi_size // 2
+
+    y0 = max(0, tip_y - half)
+    y1 = min(h, tip_y + half)
+    x0 = max(0, tip_x - half)
+    x1 = min(w, tip_x + half)
+
+    if y1 <= y0 or x1 <= x0:
+        return 0.0
+
+    current_mean = float(np.mean(gray[y0:y1, x0:x1]))
+    baseline_mean = float(np.mean(baseline_gray[y0:y1, x0:x1]))
+
+    if baseline_mean < 5.0:
+        return 0.0
+
+    deformation = (baseline_mean - current_mean) / baseline_mean
+    return float(np.clip(deformation, 0.0, 1.0))
+
+
+def send_unified_sonification(pulse_frequency, base_tone_freq, thickness_def, intensity_def, timbre_value):
     global sonification
 
     if not AUDIO_AVAILABLE:
@@ -78,18 +155,22 @@ def send_pulse_frequency(frequency, base_tone_freq=440.0):
     if sonification is None:
         try:
             sonification = DistanceBasedSonification()
-            print("🔊 Audio tone generation started")
         except Exception as exc:
-            print(f"⚠️  Could not start audio: {exc}")
+            print(f"Could not start audio: {exc}")
             return
 
-    clamped_freq = max(100.0, min(base_tone_freq, 2000.0))
-    clamped_pulse = max(0.1, min(frequency, 20.0))
+    clamped_freq = max(100.0, min(base_tone_freq, 4000.0))
+    clamped_pulse = max(0.1, min(pulse_frequency, 20.0))
+
+    gain = map_thickness_deformation_to_gain(thickness_def)
+    harmonicity = map_intensity_deformation_to_harmonicity(intensity_def)
+    mod_index = map_intensity_deformation_to_mod_index(intensity_def)
 
     try:
-        sonification.update_params(clamped_freq, clamped_pulse)
+        sonification.update_params(clamped_freq, clamped_pulse, gain,
+                                   harmonicity, mod_index, timbre_value)
     except Exception as exc:
-        print(f"⚠️  Error updating audio parameters: {exc}")
+        print(f"Error updating audio parameters: {exc}")
 
 
 def stop_tone_generator():
@@ -156,12 +237,20 @@ class DistanceBasedIOCTSonifier(BaseIOCTSonification):
         if initial_data is None or initial_data.seg_img_0 is None:
             return None
 
-        seg_img_0, ilm_line, rpe_line, _ = self.prepare_initial_segmentation(
+        seg_img_0, ilm_line, rpe_line, baseline_thickness = self.prepare_initial_segmentation(
             initial_data.seg_img_0,
             rpe_thickness_pixels=0,
         )
         needle_tip_pos = get_needle_tip_pos_from_seg(seg_img_0 == 1)
-        return initial_data, seg_img_0, [ilm_line.copy(), rpe_line.copy()], needle_tip_pos
+
+        frame_0 = initial_data.frame_0
+        if len(frame_0.shape) == 3:
+            baseline_gray = cv2.cvtColor(frame_0, cv2.COLOR_BGR2GRAY)
+        else:
+            baseline_gray = frame_0.copy()
+
+        return (initial_data, seg_img_0, [ilm_line.copy(), rpe_line.copy()],
+                needle_tip_pos, baseline_thickness, baseline_gray)
 
     def load_distance_segmentation(self, frame_file, seg_file):
         seg_img_current, _ = self.load_segmentation_from_source(
@@ -301,7 +390,7 @@ def parameterize_and_sonify_oct(
         print(f"No frames or initial segmentation available for {folder}. Skipping...")
         return
 
-    initial_data, seg_img_0, spline_prior_lines, needle_tip_pos = prepared
+    initial_data, seg_img_0, spline_prior_lines, needle_tip_pos, baseline_thickness, baseline_gray = prepared
     frame_files = initial_data.frame_files
     seg_files_path = initial_data.seg_files_path
     seg_files = initial_data.seg_files
@@ -359,6 +448,9 @@ def parameterize_and_sonify_oct(
     show_force = False
     debug = False
     index = 0
+    smoothed_thickness_def = 0.0
+    smoothed_intensity_def = 0.0
+    DEFORMATION_ALPHA = 0.3
 
     try:
         while index < len(frame_files):
@@ -411,7 +503,21 @@ def parameterize_and_sonify_oct(
                 max_freq=10.0,
             )
             base_tone_freq = session.map_region_to_tone(anatomical_region, current_class)
-            send_pulse_frequency(pulse_frequency, base_tone_freq)
+
+            thickness_def = compute_thickness_deformation(
+                needle_tip_pos, current_ilm_line, current_rpe_line, baseline_thickness,
+            )
+            intensity_def = compute_intensity_deformation(
+                frame, baseline_gray, needle_tip_pos,
+            )
+            smoothed_thickness_def = DEFORMATION_ALPHA * thickness_def + (1 - DEFORMATION_ALPHA) * smoothed_thickness_def
+            smoothed_intensity_def = DEFORMATION_ALPHA * intensity_def + (1 - DEFORMATION_ALPHA) * smoothed_intensity_def
+            timbre_value = map_region_to_timbre(anatomical_region, current_class, smoothed_thickness_def)
+
+            send_unified_sonification(
+                pulse_frequency, base_tone_freq,
+                smoothed_thickness_def, smoothed_intensity_def, timbre_value,
+            )
 
             if debug:
                 info_y = 30

@@ -60,6 +60,7 @@ old_projects/
 sonify_core/old_projects/
 processing_sonobox/linux-amd64/
 processing_sonobox/code/
+runs/
 *.onnx
 *.pth
 *.pt
